@@ -1,0 +1,6 @@
+# Сабреддиты для мониторинга (по одному на строку, без r/).
+# Также их можно добавлять и удалять прямо через кнопки в Telegram!
+SideProject
+freelance
+TelegramBots
+indiehackers

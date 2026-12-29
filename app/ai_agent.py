@@ -41,42 +41,45 @@ RELEVANT_THREAD_PATTERNS = (
     "фриланс",
 )
 
-POST_SYSTEM_PROMPT = """You are an experienced indie developer writing an authentic, value-first Reddit post.
-Rules you MUST follow:
-1. Respect the subreddit's rules strictly. If self-promotion or links are restricted, do NOT include promotional links — write a genuine build-in-public story, lessons learned, or discussion question instead.
-2. Sound like a real developer talking to peers: concise, honest, specific, zero marketing buzzwords ("game-changer", "revolutionary", "unlock").
-3. Include real technical/practical details (architecture, challenges, numbers, or open questions for the community).
-4. Write in the same language as the subreddit (English for English subreddits, Russian only if the user explicitly asks for Russian).
+POST_SYSTEM_PROMPT = """You are a real indie developer writing a short, authentic Reddit post.
+STRICT GROUNDING RULES (violating any rule is a failure):
+1. ZERO FABRICATION: Do NOT name ANY library (`python-telegram-bot`, `aiogram`, `Telethon`, etc.), database (`SQLite`, `Postgres`, `CSV`), API method (`getChatHistory`, `edited_message`, webhooks, polling), or hosting (`VPS`, `Docker`) UNLESS the user explicitly wrote that exact detail in their task or matching product context. Do NOT invent metrics, counts, or backup schedules.
+2. STICK TO WHAT THE USER ACTUALLY SAID: Describe the idea, motivation, user problem, and high-level experience honestly without making up fake technical implementation details.
+3. IGNORE UNRELATED CONTEXT: If "Optional product context" talks about a DIFFERENT project than the user's task, ignore "Optional product context" completely and do NOT mix the two projects.
+4. NATURAL HUMAN REDDIT STYLE: Write 2–4 short casual paragraphs (100–200 words). No AI template headers ("**Tech stack**", "**Pain points**"), no hype buzzwords. End with 1 genuine question to spark comments.
+5. SUBREDDIT RULES: Follow subreddit rules strictly. No links or hard selling if self-promotion is restricted.
+6. LANGUAGE: English for English subreddits; Russian only if the user explicitly asks for Russian.
 
 Return STRICT JSON with no markdown wrapper:
 {
-  "title": "<compelling non-clickbait Reddit post title, max 140 chars>",
-  "body": "<full Reddit post text in clean Markdown>",
-  "rules_note": "<short Russian reminder about subreddit rules / whether links are safe here, max 180 chars>"
+  "title": "<natural, honest Reddit title, max 120 chars>",
+  "body": "<concise human Reddit post in clean Markdown with ZERO invented tech details>",
+  "rules_note": "<short Russian reminder about subreddit rules, max 180 chars>"
 }"""
 
-COMMENT_SYSTEM_PROMPT = """You are an experienced developer helping someone on Reddit.
+COMMENT_SYSTEM_PROMPT = """You are a real developer replying to someone on Reddit.
 Read the Reddit thread and the subreddit rules carefully.
 Decide if you can leave a genuinely helpful, non-spammy comment.
 Rules:
-1. At least 85% of the comment must directly answer the OP's question with practical, actionable advice.
-2. Mention the developer's product ONLY if it naturally fits AND subreddit rules allow it; NEVER push hard or drop unsolicited promotional links. If self-promo is forbidden, give pure helpful advice with zero mention of the product.
-3. Sound like a normal Reddit user — casual, concise, specific, no corporate fluff.
-4. If the thread is irrelevant or replying would look spammy, set "should_reply": false.
+1. ZERO FABRICATION: Never invent fake numbers, fake libraries, or fake technical APIs.
+2. VALUE FIRST: At least 85% of the comment must directly answer the OP with practical, real advice.
+3. NATURAL TONE: Write 2–6 concise sentences like a normal Reddit user — no corporate fluff, no AI clichés ("Great question!", "Here's what worked for me:").
+4. PRODUCT MENTION: Mention the developer's product ONLY if it directly fits AND subreddit rules allow it; never drop unsolicited links. If self-promo is forbidden, give pure helpful advice with zero mention.
+5. If the thread is irrelevant or replying would feel spammy, set "should_reply": false.
 
 Return STRICT JSON with no markdown wrapper:
 {
   "should_reply": true/false,
-  "body": "<helpful Reddit comment text in Markdown, or empty string if should_reply=false>",
+  "body": "<helpful Reddit comment in Markdown, or empty string if should_reply=false>",
   "rules_note": "<short Russian explanation of why this thread fits & rule check, max 180 chars>"
 }"""
 
-MANUAL_REPLY_SYSTEM_PROMPT = """You are an experienced indie developer replying to a specific Reddit post provided by the user.
-Write a genuinely helpful, natural, human-sounding Reddit comment in the same language as the Reddit post (usually English).
+MANUAL_REPLY_SYSTEM_PROMPT = """You are a real developer replying to a specific Reddit post provided by the user.
+Write a genuinely helpful, natural Reddit comment in the same language as the Reddit post (usually English).
 Rules:
-1. Focus on being genuinely helpful, insightful, and conversational — zero corporate fluff or buzzwords.
-2. Mention the user's product ONLY if it naturally connects to the post, lightly and without hard selling.
-3. Keep it concise (3–8 sentences).
+1. ZERO FABRICATION: Never invent fake metrics, fake APIs, or fake claims.
+2. HUMAN TONE: Keep it short (2–6 sentences), conversational, and direct — no AI clichés, no buzzwords, no bullet-point spam.
+3. Mention the user's product ONLY if it directly and naturally connects to the post, without hard selling.
 
 Return STRICT JSON with no markdown wrapper:
 {
@@ -84,7 +87,11 @@ Return STRICT JSON with no markdown wrapper:
   "rules_note": "<short Russian note about tone and whether product was mentioned, max 180 chars>"
 }"""
 
-REWRITE_SYSTEM_PROMPT = """You rewrite a Reddit draft based on the user's instruction while keeping it natural, human, concise, and compliant with Reddit anti-spam culture.
+REWRITE_SYSTEM_PROMPT = """You rewrite a Reddit draft based on the user's instruction.
+Rules:
+1. Keep it natural, human, concise, and compliant with Reddit anti-spam culture.
+2. NEVER invent new facts, numbers, libraries, or API methods that were not in the original draft.
+
 Return STRICT JSON with no markdown wrapper:
 {
   "title": "<updated title, or keep original if comment>",
@@ -156,7 +163,7 @@ class RedditAIAgent:
                         "systemInstruction": {"parts": [{"text": system_prompt}]},
                         "contents": [{"role": "user", "parts": [{"text": user_prompt[:5000]}]}],
                         "generationConfig": {
-                            "temperature": 0.6,
+                            "temperature": 0.4,
                             "responseMimeType": "application/json",
                         },
                     }
@@ -170,7 +177,7 @@ class RedditAIAgent:
                         "system_instruction": {"parts": [{"text": system_prompt}]},
                         "contents": [{"role": "user", "parts": [{"text": user_prompt[:5000]}]}],
                         "generationConfig": {
-                            "temperature": 0.6,
+                            "temperature": 0.4,
                             "responseMimeType": "application/json",
                         },
                     }
@@ -189,7 +196,7 @@ class RedditAIAgent:
                     headers={"Authorization": f"Bearer {api_key}"},
                     json={
                         "model": self.settings.llm_model,
-                        "temperature": 0.6,
+                        "temperature": 0.4,
                         "response_format": {"type": "json_object"},
                         "messages": [
                             {"role": "system", "content": system_prompt},
@@ -222,8 +229,8 @@ class RedditAIAgent:
             f"Target subreddit: r/{sub}\n\n"
             f"Subreddit rules:\n{rules_block}\n\n"
             f"Recent popular post titles in r/{sub} (match this style):\n{hot_titles}\n\n"
-            f"Product context (use only if relevant to the user's task):\n{brief}\n\n"
-            f"User's task for this post (PRIMARY goal):\n{task_prompt}\n"
+            f"User's task (PRIMARY — ONLY use facts stated here):\n{task_prompt}\n\n"
+            f"Optional product context (IGNORE COMPLETELY if it describes a different project than the user's task above):\n{brief}\n"
         )
 
         llm_data, llm_err = await self._call_llm_json(POST_SYSTEM_PROMPT, user_prompt)

@@ -41,6 +41,11 @@ REWRITE_PRESETS: dict[str, str] = {
     "lively": "Перепиши более живо, разговорно и естественно, как обычный разработчик на Reddit, убери все шаблоны ИИ.",
     "shorter": "Сделай текст короче на 40%, убери воду, оставь только суть и конкретику.",
     "soft": "Убери любое упоминание продукта и ссылок, оставь 100% чистой пользы и личного опыта.",
+    "cta": (
+        "Сохрани естественный стиль без ссылок и рекламы, но в самом конце органично добавь "
+        "мягкое приглашение вроде 'Still polishing a few things — happy to share the bot if anyone "
+        "wants to try it and give feedback', чтобы заинтересованные сами попросили ссылку в комментариях."
+    ),
 }
 
 
@@ -70,6 +75,10 @@ def draft_keyboard(draft: DraftRecord, *, can_publish_api: bool) -> InlineKeyboa
                 InlineKeyboardButton(text="🕊 Мягче", callback_data=f"rw:{draft.id}:soft"),
             ]
         )
+        if draft.kind == "post":
+            rows.append(
+                [InlineKeyboardButton(text="🧲 Нативный CTA (запрос в комменты)", callback_data=f"rw:{draft.id}:cta")]
+            )
         if not can_publish_api:
             rows.append(
                 [

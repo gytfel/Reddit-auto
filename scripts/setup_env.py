@@ -55,8 +55,9 @@ def _ask(prompt: str, *, required: bool = False, default: str = "") -> str:
     while True:
         try:
             raw = input(f"{prompt}{suffix}: ").strip()
-        except EOFError:
-            raw = ""
+        except (EOFError, KeyboardInterrupt):
+            print("\nНастройка отменена.")
+            sys.exit(1)
         if raw:
             return raw
         if default:

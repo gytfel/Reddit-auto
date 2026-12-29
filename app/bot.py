@@ -295,6 +295,16 @@ def build_router(
 
         url_match = URL_IN_TEXT_RE.search(raw)
         post_url = url_match.group(0) if url_match else None
+        text_without_url = URL_IN_TEXT_RE.sub("", raw).strip()
+        if len(text_without_url) < 15:
+            await message.answer(
+                "⚠️ <b>Нужен сам текст поста/вопроса с Reddit</b>, а не только ссылка "
+                "(Reddit блокирует чтение по ссылкам без API-ключа).\n\n"
+                "Скопируй заголовок и текст поста с Reddit и отправь сюда (ссылку можно приписать рядом)."
+            )
+            await state.set_state(BotStates.waiting_reply_text)
+            return
+
         sub = "reddit"
         if post_url:
             sub_match = SUB_FROM_URL_RE.search(post_url)
@@ -302,7 +312,7 @@ def build_router(
                 sub = sub_match.group(1)
 
         status_msg = await message.answer("⏳ Пишу живой комментарий через ИИ...")
-        draft = await agent.draft_reply_to_text(raw, subreddit=sub, post_url=post_url)
+        draft = await agent.draft_reply_to_text(text_without_url, subreddit=sub, post_url=post_url)
         await status_msg.edit_text(
             render_draft_text(draft),
             reply_markup=draft_keyboard(draft, can_publish_api=settings.reddit_publish_enabled),

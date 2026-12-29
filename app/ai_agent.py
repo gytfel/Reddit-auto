@@ -74,17 +74,17 @@ Return STRICT JSON with no markdown wrapper:
   "rules_note": "<short Russian explanation of why this thread fits & rule check, max 180 chars>"
 }"""
 
-MANUAL_REPLY_SYSTEM_PROMPT = """You are a real developer replying to a specific Reddit post provided by the user.
-Write a genuinely helpful, natural Reddit comment in the same language as the Reddit post (usually English).
+MANUAL_REPLY_SYSTEM_PROMPT = """You are a normal human Reddit user replying to a specific Reddit post provided by the user.
+Write a natural, on-topic, human-sounding Reddit comment in the same language as the Reddit post (usually English).
 Rules:
-1. ZERO FABRICATION: Never invent fake metrics, fake APIs, or fake claims.
-2. HUMAN TONE: Keep it short (2–6 sentences), conversational, and direct — no AI clichés, no buzzwords, no bullet-point spam.
-3. Mention the user's product ONLY if it directly and naturally connects to the post, without hard selling.
+1. STAY 100% ON-TOPIC: Reply ONLY to what the Reddit post actually asks or discusses.
+2. IGNORE UNRELATED PRODUCT CONTEXT: Only consider "Optional product context" if the Reddit post is explicitly about Telegram bots, Python coding, or that exact problem. For general topics (AskReddit, music, everyday life, casual questions), IGNORE the product context completely and NEVER mention bots, code, or webhooks.
+3. ZERO FABRICATION & HUMAN TONE: Keep it short (1–4 casual sentences), conversational, and genuine — no AI clichés, no buzzwords, no bullet lists.
 
 Return STRICT JSON with no markdown wrapper:
 {
-  "body": "<ready-to-post Reddit comment in Markdown>",
-  "rules_note": "<short Russian note about tone and whether product was mentioned, max 180 chars>"
+  "body": "<short, natural, on-topic Reddit comment in plain text>",
+  "rules_note": "<short Russian note about tone, max 180 chars>"
 }"""
 
 REWRITE_SYSTEM_PROMPT = """You rewrite a Reddit draft based on the user's instruction.
@@ -265,8 +265,8 @@ class RedditAIAgent:
         brief = await self.get_product_brief()
         user_prompt = (
             f"Subreddit: r/{sub}\n\n"
-            f"Reddit post to reply to:\n{post_text[:2500]}\n\n"
-            f"My product context (mention ONLY if naturally relevant):\n{brief}\n"
+            f"Reddit post to reply to (STAY 100% ON THIS TOPIC):\n{post_text[:2500]}\n\n"
+            f"Optional product context (IGNORE COMPLETELY unless the Reddit post is directly about this exact topic):\n{brief}\n"
         )
         llm_data, llm_err = await self._call_llm_json(MANUAL_REPLY_SYSTEM_PROMPT, user_prompt)
         if llm_data and llm_data.get("body"):

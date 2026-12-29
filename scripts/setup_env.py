@@ -9,6 +9,7 @@ ENV_PATH = ROOT / ".env"
 ENV_EXAMPLE_PATH = ROOT / ".env.example"
 
 PLACEHOLDER_MARKER = "REPLACE_WITH_YOUR"
+VALID_PROVIDERS = {"gemini", "openai_compatible", "heuristic"}
 
 
 def parse_env_lines(text: str) -> dict[str, str]:
@@ -67,6 +68,19 @@ def _ask(prompt: str, *, required: bool = False, default: str = "") -> str:
         print("  Это поле обязательно. Попробуйте ещё раз.")
 
 
+def normalize_provider_input(raw_provider: str) -> tuple[str, str]:
+    """Detects if user accidentally pasted an API key into LLM_PROVIDER."""
+    cleaned = raw_provider.strip()
+    low = cleaned.lower()
+    if low in VALID_PROVIDERS:
+        return low, ""
+    if cleaned.startswith(("AIza", "AQ.")):
+        return "gemini", cleaned
+    if cleaned.startswith(("sk-", "gsk_")):
+        return "openai_compatible", cleaned
+    return "gemini", ""
+
+
 def run_interactive_setup(env_path: Path = ENV_PATH, example_path: Path = ENV_EXAMPLE_PATH) -> None:
     base_text = (
         env_path.read_text(encoding="utf-8")
@@ -91,34 +105,50 @@ def run_interactive_setup(env_path: Path = ENV_PATH, example_path: Path = ENV_EX
         default=current_allowed,
     )
 
-    llm_provider = _ask(
-        "3. LLM_PROVIDER (gemini / openai_compatible / heuristic)",
-        default=existing.get("LLM_PROVIDER", "gemini") or "gemini",
-    ).lower()
-    llm_api_key = ""
+    existing_provider = existing.get("LLM_PROVIDER", "gemini")
+    if existing_provider.lower() not in VALID_PROVIDERS:
+        existing_provider = "gemini"
+
+    raw_provider = _ask(
+        "3. LLM_PROVIDER — введите слово gemini, openai_compatible или heuristic (НЕ ключ!)",
+        default=existing_provider,
+    )
+    llm_provider, detected_key = normalize_provider_input(raw_provider)
+    llm_api_key = detected_key
+    if detected_key:
+        print(f"  [!] Распознан API-ключ — автоматически ставлю LLM_PROVIDER={llm_provider} и сохраняю ключ.")
+
     llm_model = existing.get("LLM_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash"
     llm_base_url = existing.get("LLM_BASE_URL", "https://api.openai.com/v1")
 
     if llm_provider in {"gemini", "openai_compatible"}:
-        llm_api_key = _ask(
-            "4. LLM_API_KEY (ключ Gemini / OpenRouter / DeepSeek, Enter чтобы пропустить)",
-            default=existing.get("LLM_API_KEY", ""),
-        )
+        if not llm_api_key:
+            llm_api_key = _ask(
+                "4. LLM_API_KEY (ключ Gemini AIza.../AQ.... или OpenRouter/DeepSeek, Enter чтобы пропустить)",
+                default=existing.get("LLM_API_KEY", ""),
+            )
         llm_model = _ask("5. LLM_MODEL", default=llm_model)
         if llm_provider == "openai_compatible":
             llm_base_url = _ask("6. LLM_BASE_URL", default=llm_base_url)
         if not llm_api_key:
             llm_provider = "heuristic"
 
-    print("\n--- Reddit API (опционально, для кнопки публикации в 1 клик; можно пропустить) ---")
-    reddit_client_id = _ask("7. REDDIT_CLIENT_ID", default=existing.get("REDDIT_CLIENT_ID", ""))
+    print("\n--- Reddit (опционально; можно нажать Enter и настроить потом внутри бота) ---")
+    reddit_rss_url = _ask(
+        "7. REDDIT_RSS_URL (RSS-ссылка из reddit.com/prefs/feeds/, Enter чтобы пропустить)",
+        default=existing.get("REDDIT_RSS_URL", ""),
+    )
+    reddit_client_id = _ask(
+        "8. REDDIT_CLIENT_ID (только если есть OAuth app, Enter чтобы пропустить)",
+        default=existing.get("REDDIT_CLIENT_ID", ""),
+    )
     reddit_client_secret = existing.get("REDDIT_CLIENT_SECRET", "")
     reddit_username = existing.get("REDDIT_USERNAME", "")
     reddit_password = existing.get("REDDIT_PASSWORD", "")
     if reddit_client_id:
-        reddit_client_secret = _ask("8. REDDIT_CLIENT_SECRET", default=reddit_client_secret)
-        reddit_username = _ask("9. REDDIT_USERNAME", default=reddit_username)
-        reddit_password = _ask("10. REDDIT_PASSWORD", default=reddit_password)
+        reddit_client_secret = _ask("9. REDDIT_CLIENT_SECRET", default=reddit_client_secret)
+        reddit_username = _ask("10. REDDIT_USERNAME", default=reddit_username)
+        reddit_password = _ask("11. REDDIT_PASSWORD", default=reddit_password)
 
     updates = {
         "BOT_TOKEN": bot_token,
@@ -127,6 +157,7 @@ def run_interactive_setup(env_path: Path = ENV_PATH, example_path: Path = ENV_EX
         "LLM_API_KEY": llm_api_key,
         "LLM_MODEL": llm_model,
         "LLM_BASE_URL": llm_base_url,
+        "REDDIT_RSS_URL": reddit_rss_url,
         "REDDIT_CLIENT_ID": reddit_client_id,
         "REDDIT_CLIENT_SECRET": reddit_client_secret,
         "REDDIT_USERNAME": reddit_username,

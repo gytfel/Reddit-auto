@@ -8,7 +8,12 @@ import httpx
 
 from app.config import Settings
 from app.db import Database, DraftRecord
-from app.reddit_client import RedditClient, RedditPost
+from app.reddit_client import (
+    RedditClient,
+    RedditPost,
+    build_prefilled_submit_url,
+    sanitize_subreddit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +26,7 @@ RELEVANT_THREAD_PATTERNS = (
     "finding work",
     "get orders",
     "telegram bot",
+    "telegram",
     "side project",
     "feedback",
     "roast my",
@@ -28,6 +34,8 @@ RELEVANT_THREAD_PATTERNS = (
     "looking for tools",
     "where do you find",
     "first clients",
+    "python bot",
+    "deleted messages",
     "клиент",
     "заказ",
     "фриланс",
@@ -61,6 +69,19 @@ Return STRICT JSON with no markdown wrapper:
   "should_reply": true/false,
   "body": "<helpful Reddit comment text in Markdown, or empty string if should_reply=false>",
   "rules_note": "<short Russian explanation of why this thread fits & rule check, max 180 chars>"
+}"""
+
+MANUAL_REPLY_SYSTEM_PROMPT = """You are an experienced indie developer replying to a specific Reddit post provided by the user.
+Write a genuinely helpful, natural, human-sounding Reddit comment in the same language as the Reddit post (usually English).
+Rules:
+1. Focus on being genuinely helpful, insightful, and conversational — zero corporate fluff or buzzwords.
+2. Mention the user's product ONLY if it naturally connects to the post, lightly and without hard selling.
+3. Keep it concise (3–8 sentences).
+
+Return STRICT JSON with no markdown wrapper:
+{
+  "body": "<ready-to-post Reddit comment in Markdown>",
+  "rules_note": "<short Russian note about tone and whether product was mentioned, max 180 chars>"
 }"""
 
 REWRITE_SYSTEM_PROMPT = """You rewrite a Reddit draft based on the user's instruction while keeping it natural, human, concise, and compliant with Reddit anti-spam culture.
@@ -108,30 +129,58 @@ class RedditAIAgent:
     async def get_product_brief(self) -> str:
         return await self.db.get_kv("product_brief", default=self.settings.product_brief)
 
-    async def _call_llm_json(self, system_prompt: str, user_prompt: str) -> dict | None:
+    async def get_rss_url(self) -> str:
+        return await self.db.get_kv("reddit_rss_url", default=self.settings.reddit_rss_url)
+
+    async def _call_llm_json(
+        self, system_prompt: str, user_prompt: str
+    ) -> tuple[dict | None, str | None]:
+        """Returns (parsed_json, error_note)."""
         provider = self.settings.llm_provider.strip().lower()
         api_key = self.settings.llm_api_key.strip()
         if provider == "heuristic" or not api_key:
-            return None
+            return (
+                None,
+                "Шаблонный режим (укажите LLM_PROVIDER=gemini и LLM_API_KEY в .env).",
+            )
 
         try:
             if provider == "gemini":
-                url = (
-                    f"https://generativelanguage.googleapis.com/v1beta/models/"
-                    f"{self.settings.llm_model}:generateContent"
-                )
-                payload = {
-                    "system_instruction": {"parts": [{"text": system_prompt}]},
-                    "contents": [{"parts": [{"text": user_prompt[:5000]}]}],
-                    "generationConfig": {
-                        "temperature": 0.6,
-                        "responseMimeType": "application/json",
-                    },
-                }
+                if api_key.startswith("AQ."):
+                    # Vertex AI Express Mode API key (AQ....)
+                    url = (
+                        f"https://aiplatform.googleapis.com/v1/publishers/google/models/"
+                        f"{self.settings.llm_model}:generateContent"
+                    )
+                    payload = {
+                        "systemInstruction": {"parts": [{"text": system_prompt}]},
+                        "contents": [{"role": "user", "parts": [{"text": user_prompt[:5000]}]}],
+                        "generationConfig": {
+                            "temperature": 0.6,
+                            "responseMimeType": "application/json",
+                        },
+                    }
+                else:
+                    # Google AI Studio API key (AIza...)
+                    url = (
+                        f"https://generativelanguage.googleapis.com/v1beta/models/"
+                        f"{self.settings.llm_model}:generateContent"
+                    )
+                    payload = {
+                        "system_instruction": {"parts": [{"text": system_prompt}]},
+                        "contents": [{"role": "user", "parts": [{"text": user_prompt[:5000]}]}],
+                        "generationConfig": {
+                            "temperature": 0.6,
+                            "responseMimeType": "application/json",
+                        },
+                    }
                 resp = await self._llm_http.post(url, params={"key": api_key}, json=payload)
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    detail = resp.text[:160].replace("\n", " ")
+                    logger.warning("Gemini API HTTP %s: %s", resp.status_code, detail)
+                    return None, f"Ошибка Gemini API (HTTP {resp.status_code}): проверьте ключ/регион."
                 raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                return _clean_json_text(raw)
+                return _clean_json_text(raw), None
 
             if provider == "openai_compatible":
                 url = f"{self.settings.llm_base_url.rstrip('/')}/chat/completions"
@@ -148,16 +197,20 @@ class RedditAIAgent:
                         ],
                     },
                 )
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    detail = resp.text[:160].replace("\n", " ")
+                    logger.warning("OpenAI-compatible HTTP %s: %s", resp.status_code, detail)
+                    return None, f"Ошибка LLM API (HTTP {resp.status_code}): проверьте ключ и модель."
                 raw = resp.json()["choices"][0]["message"]["content"]
-                return _clean_json_text(raw)
+                return _clean_json_text(raw), None
+
+            return None, f"Неизвестный LLM_PROVIDER='{provider}'. Используйте gemini или openai_compatible."
         except Exception as exc:
             logger.warning("LLM call failed (%s); falling back to template", exc)
-            return None
-        return None
+            return None, f"Сбой запроса к ИИ ({type(exc).__name__}); показан шаблон."
 
     async def draft_post_from_task(self, subreddit: str, task_prompt: str) -> DraftRecord:
-        sub = subreddit.removeprefix("r/").removeprefix("/r/").strip("/")
+        sub = sanitize_subreddit(subreddit) or "SideProject"
         rules = await self.reddit.fetch_subreddit_rules(sub)
         hot_posts = await self.reddit.fetch_posts(sub, sort="hot", limit=5)
         brief = await self.get_product_brief()
@@ -169,11 +222,11 @@ class RedditAIAgent:
             f"Target subreddit: r/{sub}\n\n"
             f"Subreddit rules:\n{rules_block}\n\n"
             f"Recent popular post titles in r/{sub} (match this style):\n{hot_titles}\n\n"
-            f"Product context:\n{brief}\n\n"
-            f"User's task for this post:\n{task_prompt}\n"
+            f"Product context (use only if relevant to the user's task):\n{brief}\n\n"
+            f"User's task for this post (PRIMARY goal):\n{task_prompt}\n"
         )
 
-        llm_data = await self._call_llm_json(POST_SYSTEM_PROMPT, user_prompt)
+        llm_data, llm_err = await self._call_llm_json(POST_SYSTEM_PROMPT, user_prompt)
         if llm_data and llm_data.get("title") and llm_data.get("body"):
             title = str(llm_data["title"]).strip()[:200]
             body = str(llm_data["body"]).strip()
@@ -183,18 +236,10 @@ class RedditAIAgent:
             body = (
                 f"Hey r/{sub},\n\n"
                 f"{task_prompt.strip()}\n\n"
-                f"Context: {brief}\n\n"
                 "Curious how others here solve this — happy to share technical details "
                 "or lessons learned if anyone wants to discuss!"
             )
-            rules_note = (
-                "Шаблонный черновик (добавьте LLM_API_KEY в .env для полноценной ИИ-генерации). "
-                + (
-                    f"Прочитано правил сабреддита: {len(rules)}."
-                    if rules
-                    else "Проверьте правила сабреддита перед публикацией."
-                )
-            )
+            rules_note = llm_err or "Проверьте правила сабреддита перед публикацией."
 
         return await self.db.create_draft(
             kind="post",
@@ -203,7 +248,41 @@ class RedditAIAgent:
             title=title,
             body=body,
             rules_note=rules_note,
-            target_url=f"https://www.reddit.com/r/{sub}/submit",
+            target_url=build_prefilled_submit_url(sub, title, body),
+        )
+
+    async def draft_reply_to_text(
+        self, post_text: str, *, subreddit: str = "reddit", post_url: str | None = None
+    ) -> DraftRecord:
+        sub = sanitize_subreddit(subreddit) or "reddit"
+        brief = await self.get_product_brief()
+        user_prompt = (
+            f"Subreddit: r/{sub}\n\n"
+            f"Reddit post to reply to:\n{post_text[:2500]}\n\n"
+            f"My product context (mention ONLY if naturally relevant):\n{brief}\n"
+        )
+        llm_data, llm_err = await self._call_llm_json(MANUAL_REPLY_SYSTEM_PROMPT, user_prompt)
+        if llm_data and llm_data.get("body"):
+            body = str(llm_data["body"]).strip()
+            rules_note = str(llm_data.get("rules_note") or "").strip()[:240]
+        else:
+            body = (
+                "Really interesting point — I ran into a similar issue recently and found that "
+                "keeping the workflow lightweight with strict filtering saved a ton of time. "
+                "Curious what stack or approach you ended up going with?"
+            )
+            rules_note = llm_err or "Проверьте комментарий перед отправкой."
+
+        snippet = re.sub(r"\s+", " ", post_text).strip()[:120]
+        return await self.db.create_draft(
+            kind="comment",
+            subreddit=sub,
+            task_prompt=f"Manual reply: {snippet}",
+            target_url=post_url,
+            target_title=snippet,
+            title=f"Ответ для r/{sub}",
+            body=body,
+            rules_note=rules_note,
         )
 
     async def scan_subreddits_and_draft(
@@ -214,67 +293,79 @@ class RedditAIAgent:
     ) -> list[DraftRecord]:
         subs = subreddits if subreddits is not None else await self.db.list_subreddits()
         brief = await self.get_product_brief()
+        rss_url = (await self.get_rss_url()).strip()
         created: list[DraftRecord] = []
 
-        for sub in subs:
+        candidate_posts: list[RedditPost] = []
+        if rss_url:
+            rss_posts = await self.reddit.fetch_rss_feed(rss_url)
+            if subs:
+                allowed = {sanitize_subreddit(s).lower() for s in subs}
+                filtered = [p for p in rss_posts if p.subreddit.lower() in allowed]
+                candidate_posts.extend(filtered if filtered else rss_posts)
+            else:
+                candidate_posts.extend(rss_posts)
+
+        if not candidate_posts:
+            for sub in subs:
+                posts = await self.reddit.fetch_posts(sub, sort="new", limit=15)
+                candidate_posts.extend(posts)
+
+        rules_cache: dict[str, list[str]] = {}
+
+        for post in candidate_posts:
             if len(created) >= max_drafts:
                 break
-            posts = await self.reddit.fetch_posts(sub, sort="new", limit=15)
-            rules: list[str] | None = None
+            if await self.db.is_post_seen(post.reddit_id):
+                continue
+            await self.db.mark_post_seen(post.reddit_id, post.subreddit)
 
-            for post in posts:
-                if len(created) >= max_drafts:
-                    break
-                if await self.db.is_post_seen(post.reddit_id):
+            if not is_relevant_thread(post):
+                continue
+
+            sub_key = post.subreddit.lower()
+            if sub_key not in rules_cache:
+                rules_cache[sub_key] = await self.reddit.fetch_subreddit_rules(post.subreddit)
+            rules = rules_cache[sub_key]
+            rules_block = "\n".join(rules) if rules else "Avoid promo links; focus on helpful advice."
+
+            user_prompt = (
+                f"Subreddit: r/{post.subreddit}\n"
+                f"Rules:\n{rules_block}\n\n"
+                f"Thread title: {post.title}\n"
+                f"Thread text:\n{post.selftext[:1500]}\n\n"
+                f"Your product (mention ONLY if genuinely relevant & allowed): {brief}\n"
+            )
+            llm_data, llm_err = await self._call_llm_json(COMMENT_SYSTEM_PROMPT, user_prompt)
+
+            if llm_data is not None:
+                if not llm_data.get("should_reply"):
                     continue
-                await self.db.mark_post_seen(post.reddit_id, post.subreddit)
-
-                if not is_relevant_thread(post):
+                body = str(llm_data.get("body") or "").strip()
+                if not body:
                     continue
-
-                if rules is None:
-                    rules = await self.reddit.fetch_subreddit_rules(sub)
-                rules_block = "\n".join(rules) if rules else "Avoid promo links; focus on helpful advice."
-
-                user_prompt = (
-                    f"Subreddit: r/{post.subreddit}\n"
-                    f"Rules:\n{rules_block}\n\n"
-                    f"Thread title: {post.title}\n"
-                    f"Thread text:\n{post.selftext[:1500]}\n\n"
-                    f"Your product (mention ONLY if genuinely relevant & allowed): {brief}\n"
+                rules_note = str(llm_data.get("rules_note") or "").strip()[:240]
+            else:
+                body = (
+                    "What worked best for me was monitoring niche communities with tight keyword "
+                    "filtering instead of competing on crowded job boards hours after posting. "
+                    "Replying within the first 5–10 minutes with 2–3 relevant examples made the "
+                    "biggest difference."
                 )
-                llm_data = await self._call_llm_json(COMMENT_SYSTEM_PROMPT, user_prompt)
+                rules_note = llm_err or "Проверьте текст перед публикацией."
 
-                if llm_data is not None:
-                    if not llm_data.get("should_reply"):
-                        continue
-                    body = str(llm_data.get("body") or "").strip()
-                    if not body:
-                        continue
-                    rules_note = str(llm_data.get("rules_note") or "").strip()[:240]
-                else:
-                    body = (
-                        "What worked best for me was monitoring niche communities with tight keyword "
-                        "filtering instead of competing on crowded job boards hours after posting. "
-                        "Replying within the first 5–10 minutes with 2–3 relevant examples made the "
-                        "biggest difference."
-                    )
-                    rules_note = (
-                        "Релевантный тред (шаблон без LLM_API_KEY — проверьте текст перед публикацией)."
-                    )
-
-                draft = await self.db.create_draft(
-                    kind="comment",
-                    subreddit=post.subreddit,
-                    task_prompt=f"Reply to thread: {post.title}",
-                    target_thing_id=post.fullname,
-                    target_url=post.url,
-                    target_title=post.title,
-                    title=f"Комментарий в r/{post.subreddit}",
-                    body=body,
-                    rules_note=rules_note,
-                )
-                created.append(draft)
+            draft = await self.db.create_draft(
+                kind="comment",
+                subreddit=post.subreddit,
+                task_prompt=f"Reply to thread: {post.title}",
+                target_thing_id=post.fullname,
+                target_url=post.url,
+                target_title=post.title,
+                title=f"Комментарий в r/{post.subreddit}",
+                body=body,
+                rules_note=rules_note,
+            )
+            created.append(draft)
 
         return created
 
@@ -290,7 +381,7 @@ class RedditAIAgent:
             f"Current body:\n{draft.body}\n\n"
             f"Rewrite instruction: {instruction}\n"
         )
-        llm_data = await self._call_llm_json(REWRITE_SYSTEM_PROMPT, user_prompt)
+        llm_data, llm_err = await self._call_llm_json(REWRITE_SYSTEM_PROMPT, user_prompt)
         if llm_data and llm_data.get("body"):
             new_title = (
                 str(llm_data.get("title") or draft.title).strip()[:200]
@@ -299,8 +390,17 @@ class RedditAIAgent:
             )
             new_body = str(llm_data["body"]).strip()
             new_note = str(llm_data.get("rules_note") or draft.rules_note).strip()[:240]
+            new_url = (
+                build_prefilled_submit_url(draft.subreddit, new_title, new_body)
+                if draft.kind == "post"
+                else draft.target_url
+            )
             return await self.db.update_draft_content(
-                draft_id, title=new_title, body=new_body, rules_note=new_note
+                draft_id,
+                title=new_title,
+                body=new_body,
+                rules_note=new_note,
+                target_url=new_url,
             )
 
         updated_body = draft.body
@@ -310,7 +410,7 @@ class RedditAIAgent:
             draft_id,
             title=draft.title,
             body=updated_body,
-            rules_note="Для ИИ-рерайта укажите LLM_PROVIDER=gemini и LLM_API_KEY в .env.",
+            rules_note=llm_err or "Для ИИ-рерайта укажите LLM_PROVIDER=gemini и LLM_API_KEY в .env.",
         )
 
     async def publish_draft(self, draft_id: int) -> tuple[bool, str]:
@@ -323,8 +423,8 @@ class RedditAIAgent:
         if not self.settings.reddit_publish_enabled:
             return (
                 False,
-                "Reddit API не подключён в .env (REDDIT_CLIENT_ID / SECRET / USERNAME / PASSWORD). "
-                "Скопируйте текст вручную и перейдите по кнопке-ссылке на Reddit.",
+                "Reddit API не подключён. Нажмите кнопку «🔗 Открыть r/... с готовым текстом» ниже "
+                "или скопируйте текст в 1 тап и опубликуйте вручную.",
             )
 
         published_24h = await self.db.count_published_last_24h()

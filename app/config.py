@@ -22,11 +22,12 @@ class Settings(BaseSettings):
     llm_model: str = Field(default="gemini-2.5-flash", alias="LLM_MODEL")
     llm_base_url: str = Field(default="https://api.openai.com/v1", alias="LLM_BASE_URL")
 
-    # Reddit OAuth2 (script app)
+    # Reddit OAuth2 (script app) + Official personal RSS feed (reddit.com/prefs/feeds)
     reddit_client_id: str = Field(default="", alias="REDDIT_CLIENT_ID")
     reddit_client_secret: str = Field(default="", alias="REDDIT_CLIENT_SECRET")
     reddit_username: str = Field(default="", alias="REDDIT_USERNAME")
     reddit_password: str = Field(default="", alias="REDDIT_PASSWORD")
+    reddit_rss_url: str = Field(default="", alias="REDDIT_RSS_URL")
     reddit_user_agent: str = Field(
         default="python:reddit-auto-ai-assistant:1.0", alias="REDDIT_USER_AGENT"
     )

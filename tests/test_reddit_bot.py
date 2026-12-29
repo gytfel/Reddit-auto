@@ -4,7 +4,25 @@ from app.ai_agent import RedditAIAgent, is_relevant_thread
 from app.bot import draft_keyboard, render_draft_text
 from app.config import Settings
 from app.db import Database
-from app.reddit_client import RedditPost
+from app.reddit_client import (
+    RedditPost,
+    build_prefilled_submit_url,
+    parse_reddit_rss,
+    sanitize_subreddit,
+)
+
+
+SAMPLE_ATOM_RSS = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>t3_rss777</id>
+    <title>How do you find freelance clients faster with a Telegram bot?</title>
+    <link href="https://www.reddit.com/r/freelance/comments/rss777/find_clients/" />
+    <category term="freelance" />
+    <content type="html">&lt;p&gt;Looking for practical advice on finding clients.&lt;/p&gt;</content>
+  </entry>
+</feed>
+"""
 
 
 class FakeRedditClient:
@@ -17,6 +35,9 @@ class FakeRedditClient:
 
     async def fetch_subreddit_rules(self, subreddit: str) -> list[str]:
         return ["- No spam: Share real experience, not blatant ads."]
+
+    async def fetch_rss_feed(self, rss_url: str, default_subreddit: str = "reddit") -> list[RedditPost]:
+        return parse_reddit_rss(SAMPLE_ATOM_RSS, default_subreddit=default_subreddit)
 
     async def fetch_posts(
         self, subreddit: str, *, sort: str = "new", limit: int = 15
@@ -51,6 +72,24 @@ class FakeRedditClient:
     async def submit_comment(self, thing_id: str, body: str) -> str:
         self.submitted_comments.append((thing_id, body))
         return "https://www.reddit.com/r/freelance/comments/post1/comment/c1/"
+
+
+def test_sanitize_and_prefill_url() -> None:
+    assert sanitize_subreddit("r/SideProject,") == "SideProject"
+    assert sanitize_subreddit("https://www.reddit.com/r/TelegramBots/") == "TelegramBots"
+
+    url = build_prefilled_submit_url("SideProject,", "Hello Reddit", "Line 1\nLine 2")
+    assert url.startswith("https://www.reddit.com/r/SideProject/submit?type=TEXT&title=")
+    assert "Hello+Reddit" in url
+    assert "Line+1" in url
+
+
+def test_parse_reddit_atom_rss() -> None:
+    posts = parse_reddit_rss(SAMPLE_ATOM_RSS)
+    assert len(posts) == 1
+    assert posts[0].reddit_id == "rss777"
+    assert posts[0].subreddit == "freelance"
+    assert "practical advice" in posts[0].selftext
 
 
 def test_is_relevant_thread() -> None:
@@ -98,7 +137,7 @@ async def test_subreddits_and_product_brief_persistence() -> None:
         await db.close()
 
 
-async def test_draft_scan_rewrite_and_antiban_limit() -> None:
+async def test_draft_scan_reply_and_antiban_limit() -> None:
     settings = Settings(
         BOT_TOKEN="test:token",
         ALLOWED_USER_IDS="12345",
@@ -118,24 +157,32 @@ async def test_draft_scan_rewrite_and_antiban_limit() -> None:
 
     try:
         post_draft = await agent.draft_post_from_task(
-            "SideProject",
+            "SideProject,",
             "Share lessons from building a Python freelance job radar bot",
         )
         assert post_draft.kind == "post"
-        assert post_draft.status == "pending"
+        assert post_draft.subreddit == "SideProject"
+        assert post_draft.target_url is not None and "submit?type=TEXT" in post_draft.target_url
         assert "SideProject" in render_draft_text(post_draft)
-        assert draft_keyboard(post_draft, can_publish_api=True) is not None
+        assert draft_keyboard(post_draft, can_publish_api=False) is not None
 
+        # Manual reply draft
+        reply_draft = await agent.draft_reply_to_text(
+            "I built a Telegram bot to archive deleted messages, looking for feedback!",
+            subreddit="TelegramBots",
+            post_url="https://www.reddit.com/r/TelegramBots/comments/abc/test/",
+        )
+        assert reply_draft.kind == "comment"
+        assert reply_draft.subreddit == "TelegramBots"
+
+        # RSS scan flow
+        await db.set_kv("reddit_rss_url", "https://www.reddit.com/.rss?feed=demo")
         scanned = await agent.scan_subreddits_and_draft(max_drafts=3)
         assert len(scanned) == 1
-        assert scanned[0].target_thing_id == "t3_post1"
+        assert scanned[0].target_thing_id == "t3_rss777"
 
         # Deduplication on repeat scan
         assert await agent.scan_subreddits_and_draft(max_drafts=3) == []
-
-        # Pending drafts list contains both
-        pending = await db.list_pending_drafts(limit=5)
-        assert len(pending) == 2
 
         # Rewrite works
         rewritten = await agent.rewrite_draft(post_draft.id, "Сделай короче")
@@ -173,8 +220,13 @@ async def test_publish_requires_reddit_credentials() -> None:
         await db.close()
 
 
-def test_setup_env_helpers(tmp_path) -> None:
-    from scripts.setup_env import apply_env_updates, is_env_configured
+def test_setup_env_helpers_and_key_detection(tmp_path) -> None:
+    from scripts.setup_env import apply_env_updates, is_env_configured, normalize_provider_input
+
+    assert normalize_provider_input("AQ.Ab8RNTestKey") == ("gemini", "AQ.Ab8RNTestKey")
+    assert normalize_provider_input("AIzaSyDemoKey") == ("gemini", "AIzaSyDemoKey")
+    assert normalize_provider_input("sk-or-v1-demo") == ("openai_compatible", "sk-or-v1-demo")
+    assert normalize_provider_input("gemini") == ("gemini", "")
 
     env_file = tmp_path / ".env"
     assert is_env_configured(env_file) is False

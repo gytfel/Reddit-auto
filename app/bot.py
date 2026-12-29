@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import re
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -20,14 +21,19 @@ from aiogram.types import (
 from app.ai_agent import RedditAIAgent
 from app.config import Settings
 from app.db import Database, DraftRecord
+from app.reddit_client import SUB_FROM_URL_RE, sanitize_subreddit
 
 logger = logging.getLogger(__name__)
+
+URL_IN_TEXT_RE = re.compile(r"https?://(?:www\.|old\.)?reddit\.com/\S+", re.IGNORECASE)
 
 
 class BotStates(StatesGroup):
     waiting_subreddit = State()
     waiting_task = State()
+    waiting_reply_text = State()
     waiting_new_sub = State()
+    waiting_rss_url = State()
     waiting_product_brief = State()
 
 
@@ -41,9 +47,10 @@ REWRITE_PRESETS: dict[str, str] = {
 def main_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="✍️ Написать пост"), KeyboardButton(text="🔍 Сканировать треды")],
-            [KeyboardButton(text="📋 Черновики"), KeyboardButton(text="📌 Сабреддиты")],
-            [KeyboardButton(text="📝 О продукте"), KeyboardButton(text="📊 Статус")],
+            [KeyboardButton(text="✍️ Написать пост"), KeyboardButton(text="💬 Ответ на пост")],
+            [KeyboardButton(text="🔍 Сканировать треды"), KeyboardButton(text="📋 Черновики")],
+            [KeyboardButton(text="📌 Сабреддиты и RSS"), KeyboardButton(text="📝 О продукте")],
+            [KeyboardButton(text="📊 Статус")],
         ],
         resize_keyboard=True,
     )
@@ -52,14 +59,10 @@ def main_keyboard() -> ReplyKeyboardMarkup:
 def draft_keyboard(draft: DraftRecord, *, can_publish_api: bool) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if draft.status == "pending":
-        pub_label = (
-            "✅ Опубликовать на Reddit"
-            if can_publish_api
-            else "✅ Опубликовать (нужен Reddit API)"
-        )
-        rows.append(
-            [InlineKeyboardButton(text=pub_label, callback_data=f"pub:{draft.id}")]
-        )
+        if can_publish_api:
+            rows.append(
+                [InlineKeyboardButton(text="✅ Опубликовать на Reddit", callback_data=f"pub:{draft.id}")]
+            )
         rows.append(
             [
                 InlineKeyboardButton(text="🔄 Живее", callback_data=f"rw:{draft.id}:lively"),
@@ -67,27 +70,32 @@ def draft_keyboard(draft: DraftRecord, *, can_publish_api: bool) -> InlineKeyboa
                 InlineKeyboardButton(text="🕊 Мягче", callback_data=f"rw:{draft.id}:soft"),
             ]
         )
-        rows.append(
-            [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"rej:{draft.id}")]
-        )
+        if not can_publish_api:
+            rows.append(
+                [
+                    InlineKeyboardButton(text="☑️ Опубликовал вручную", callback_data=f"done:{draft.id}"),
+                    InlineKeyboardButton(text="❌ Отклонить", callback_data=f"rej:{draft.id}"),
+                ]
+            )
+        else:
+            rows.append(
+                [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"rej:{draft.id}")]
+            )
 
     link_url = draft.published_url or draft.target_url
     if link_url:
-        link_text = (
-            "🌐 Открыть опубликованное"
-            if draft.published_url
-            else (
-                "🔗 Открыть тред на Reddit"
-                if draft.kind == "comment"
-                else f"🔗 Открыть r/{draft.subreddit}"
-            )
-        )
+        if draft.published_url:
+            link_text = "🌐 Открыть опубликованное"
+        elif draft.kind == "post":
+            link_text = f"🚀 Открыть r/{draft.subreddit} с готовым текстом"
+        else:
+            link_text = "🔗 Открыть тред на Reddit"
         rows.append([InlineKeyboardButton(text=link_text, url=link_url)])
 
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def subreddits_keyboard(subs: list[str]) -> InlineKeyboardMarkup:
+def subreddits_keyboard(subs: list[str], *, has_rss: bool) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     for sub in subs:
         rows.append(
@@ -101,13 +109,15 @@ def subreddits_keyboard(subs: list[str]) -> InlineKeyboardMarkup:
     rows.append(
         [InlineKeyboardButton(text="➕ Добавить сабреддит", callback_data="sub:add")]
     )
+    rss_label = "📡 Изменить RSS-ленту Reddit" if has_rss else "📡 Подключить RSS-ленту (prefs/feeds)"
+    rows.append([InlineKeyboardButton(text=rss_label, callback_data="rss:set")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def render_draft_text(draft: DraftRecord) -> str:
     kind_label = "📝 Пост на Reddit" if draft.kind == "post" else "💬 Комментарий на Reddit"
     status_badge = {
-        "pending": "⏳ Ожидает одобрения",
+        "pending": "⏳ Ожидает публикации",
         "published": "✅ Опубликовано",
         "rejected": "🗑 Отклонено",
     }.get(draft.status, draft.status)
@@ -119,15 +129,15 @@ def render_draft_text(draft: DraftRecord) -> str:
     if draft.kind == "comment" and draft.target_title:
         lines.append(f"🎯 <b>Тред:</b> {html.escape(draft.target_title[:160])}")
     if draft.kind == "post":
-        lines.append(f"\n<b>Заголовок:</b>\n<code>{html.escape(draft.title)}</code>")
+        lines.append(f"\n<b>Заголовок</b> <i>(нажми, чтобы скопировать)</i>:\n<code>{html.escape(draft.title)}</code>")
 
     body_preview = draft.body
     if len(body_preview) > 2800:
         body_preview = body_preview[:2797].rstrip() + "..."
-    lines.append(f"\n<b>Текст:</b>\n{html.escape(body_preview)}")
+    lines.append(f"\n<b>Текст</b> <i>(нажми, чтобы скопировать)</i>:\n<pre>{html.escape(body_preview)}</pre>")
 
     if draft.rules_note:
-        lines.append(f"\n⚠️ <i>Проверка правил: {html.escape(draft.rules_note)}</i>")
+        lines.append(f"\n⚠️ <i>{html.escape(draft.rules_note)}</i>")
 
     return "\n".join(lines)
 
@@ -162,10 +172,10 @@ def build_router(
         await state.clear()
         await message.answer(
             "🤖 <b>Привет! Я твой Reddit ИИ-агент.</b>\n\n"
-            "Что я умею:\n"
-            "• <b>✍️ Написать пост</b> — даёшь задачу, я читаю правила и топ-посты сабреддита и готовлю живой пост.\n"
-            "• <b>🔍 Сканировать треды</b> — ищу свежие вопросы твоей аудитории и пишу полезные ответы.\n"
-            "• <b>✅ Публикация в 1 клик</b> — ничего не отправляется на Reddit без твоего одобрения (плюс встроен антибан-лимит).\n\n"
+            "• <b>✍️ Написать пост</b> — даёшь задачу, я пишу живой пост и даю кнопку, которая открывает Reddit уже с готовым текстом.\n"
+            "• <b>💬 Ответ на пост</b> — скидываешь текст любого треда с Reddit, я пишу естественный комментарий.\n"
+            "• <b>🔍 Сканировать треды</b> — ищу свежие вопросы в твоей RSS-ленте Reddit.\n"
+            "• <b>📝 О продукте</b> — настрой описание своего бота/проекта.\n\n"
             "Быстрая команда: <code>/post SideProject Опиши задачу...</code>",
             reply_markup=main_keyboard(),
         )
@@ -180,12 +190,16 @@ def build_router(
         if len(parts) < 2:
             await message.answer(
                 "Использование:\n"
-                "<code>/post SideProject Расскажи честно как я за выходные сделал Python-бота для поиска фриланс-заказов</code>"
+                "<code>/post SideProject Расскажи честно как я сделал Python-бота</code>"
             )
             return
-        subreddit, task = parts[0], parts[1]
+        subreddit = sanitize_subreddit(parts[0])
+        task = parts[1]
+        if not subreddit:
+            await message.answer("Некорректное название сабреддита. Пример: <code>SideProject</code>")
+            return
         status_msg = await message.answer(
-            f"⏳ Читаю правила и свежие посты <code>r/{html.escape(subreddit.removeprefix('r/'))}</code>, пишу черновик..."
+            f"⏳ Готовлю пост для <code>r/{html.escape(subreddit)}</code>..."
         )
         draft = await agent.draft_post_from_task(subreddit, task)
         await status_msg.edit_text(
@@ -199,11 +213,11 @@ def build_router(
         if await _deny_if_unauthorized(message):
             return
         subs = await db.list_subreddits()
-        hint = ", ".join(f"<code>{html.escape(s)}</code>" for s in subs[:6]) or "<code>SideProject</code>"
+        hint = " • ".join(f"<code>{html.escape(s)}</code>" for s in subs[:6]) or "<code>SideProject</code>"
         await state.set_state(BotStates.waiting_subreddit)
         await message.answer(
             f"📌 В какой сабреддит пишем пост?\n"
-            f"Отправь название без пробелов (например: {hint})."
+            f"Отправь название (например: {hint})."
         )
 
     @router.message(BotStates.waiting_subreddit)
@@ -211,17 +225,15 @@ def build_router(
         if await _deny_if_unauthorized(message):
             await state.clear()
             return
-        sub = (message.text or "").strip().removeprefix("r/").removeprefix("/r/").strip("/")
-        if not sub or " " in sub:
-            await message.answer("Введите название сабреддита одним словом, например: <code>SideProject</code>")
+        sub = sanitize_subreddit(message.text or "")
+        if not sub:
+            await message.answer("Введите название сабреддита латиницей, например: <code>SideProject</code>")
             return
         await state.update_data(subreddit=sub)
         await state.set_state(BotStates.waiting_task)
         await message.answer(
             f"✍️ Опиши задачу для поста в <code>r/{html.escape(sub)}</code> (можно по-русски — "
-            "агент сам переведёт и подстроит под стиль сабреддита).\n\n"
-            "Например: <i>Поделись опытом, как я сделал Telegram-бота на Python для фильтрации "
-            "фриланс-заказов, и спроси у людей, где они ищут клиентов</i>."
+            "агент сам напишет живой английский пост под стиль сабреддита)."
         )
 
     @router.message(BotStates.waiting_task)
@@ -238,7 +250,7 @@ def build_router(
         await state.clear()
 
         status_msg = await message.answer(
-            f"⏳ Изучаю правила <code>r/{html.escape(sub)}</code> и пишу черновик..."
+            f"⏳ Генерирую пост для <code>r/{html.escape(sub)}</code>..."
         )
         draft = await agent.draft_post_from_task(sub, task)
         await status_msg.edit_text(
@@ -247,20 +259,71 @@ def build_router(
             disable_web_page_preview=True,
         )
 
+    # === Manual Reply to Reddit post ===
+
+    @router.message(Command("reply"))
+    @router.message(F.text == "💬 Ответ на пост")
+    async def btn_reply_post(message: Message, state: FSMContext) -> None:
+        if await _deny_if_unauthorized(message):
+            return
+        await state.set_state(BotStates.waiting_reply_text)
+        await message.answer(
+            "💬 <b>Пришли текст поста с Reddit</b>, на который хочешь ответить "
+            "(можно вместе со ссылкой на тред — я сам определю сабреддит и добавлю кнопку перехода).\n\n"
+            "ИИ напишет естественный, полезный комментарий без навязчивой рекламы."
+        )
+
+    @router.message(BotStates.waiting_reply_text)
+    async def fsm_reply_text(message: Message, state: FSMContext) -> None:
+        if await _deny_if_unauthorized(message):
+            await state.clear()
+            return
+        raw = (message.text or "").strip()
+        if len(raw) < 15:
+            await message.answer("Пришли хотя бы пару предложений из поста Reddit (от 15 символов).")
+            return
+        await state.clear()
+
+        url_match = URL_IN_TEXT_RE.search(raw)
+        post_url = url_match.group(0) if url_match else None
+        sub = "reddit"
+        if post_url:
+            sub_match = SUB_FROM_URL_RE.search(post_url)
+            if sub_match:
+                sub = sub_match.group(1)
+
+        status_msg = await message.answer("⏳ Пишу живой комментарий через ИИ...")
+        draft = await agent.draft_reply_to_text(raw, subreddit=sub, post_url=post_url)
+        await status_msg.edit_text(
+            render_draft_text(draft),
+            reply_markup=draft_keyboard(draft, can_publish_api=settings.reddit_publish_enabled),
+            disable_web_page_preview=True,
+        )
+
+    # === Subreddit / RSS Scanner ===
+
     async def _run_scan(message: Message) -> None:
         subs = await db.list_subreddits()
-        if not subs:
-            await message.answer("Список сабреддитов пуст. Добавьте их через «📌 Сабреддиты».")
+        rss_url = (await agent.get_rss_url()).strip()
+        if not subs and not rss_url:
+            await message.answer(
+                "Не заданы ни сабреддиты, ни RSS-лента. Нажмите «📌 Сабреддиты и RSS»."
+            )
             return
-        status_msg = await message.answer(
-            f"🔍 Сканирую {len(subs)} сабреддит(ов) на свежие релевантные треды..."
-        )
+        source_note = "вашей RSS-ленты Reddit" if rss_url else f"{len(subs)} сабреддит(ов)"
+        status_msg = await message.answer(f"🔍 Сканирую треды из {source_note}...")
         drafts = await agent.scan_subreddits_and_draft(subs, max_drafts=3)
         if not drafts:
-            await status_msg.edit_text(
-                "Новых подходящих тредов пока не найдено (либо Reddit ограничил анонимные запросы — "
-                "при подключённом OAuth в .env сканирование работает стабильнее)."
-            )
+            if not rss_url and not settings.reddit_publish_enabled:
+                await status_msg.edit_text(
+                    "Новых подходящих тредов не получено (Reddit ограничивает анонимный JSON).\n\n"
+                    "💡 <b>Как включить стабильное сканирование без API-ключа:</b>\n"
+                    "1. Подпишись на нужные сабреддиты на Reddit.\n"
+                    "2. Открой <code>https://www.reddit.com/prefs/feeds/</code> → скопируй ссылку <b>RSS</b> напротив <i>your front page</i>.\n"
+                    "3. В боте нажми <b>«📌 Сабреддиты и RSS» → «📡 Подключить RSS-ленту»</b> и вставь ссылку!"
+                )
+            else:
+                await status_msg.edit_text("Новых подходящих тредов пока не найдено — попробуйте чуть позже.")
             return
         await status_msg.edit_text(f"✅ Найдено релевантных тредов: <b>{len(drafts)}</b>")
         for draft in drafts:
@@ -286,7 +349,7 @@ def build_router(
         await state.clear()
         drafts = await db.list_pending_drafts(limit=5)
         if not drafts:
-            await message.answer("📭 Нет ожидающих черновиков. Нажмите «✍️ Написать пост» или «🔍 Сканировать треды».")
+            await message.answer("📭 Нет ожидающих черновиков. Нажмите «✍️ Написать пост» или «💬 Ответ на пост».")
             return
         for draft in drafts:
             await message.answer(
@@ -295,16 +358,19 @@ def build_router(
                 disable_web_page_preview=True,
             )
 
-    @router.message(F.text == "📌 Сабреддиты")
+    @router.message(F.text.in_({"📌 Сабреддиты", "📌 Сабреддиты и RSS"}))
     async def btn_subreddits(message: Message, state: FSMContext) -> None:
         if await _deny_if_unauthorized(message):
             return
         await state.clear()
         subs = await db.list_subreddits()
+        rss_url = (await agent.get_rss_url()).strip()
         listing = "\n".join(f"• <code>r/{html.escape(s)}</code>" for s in subs) or "список пуст"
+        rss_line = "✅ Подключена" if rss_url else "❌ Не подключена (взять на reddit.com/prefs/feeds/)"
         await message.answer(
-            f"📌 <b>Отслеживаемые сабреддиты:</b>\n\n{listing}",
-            reply_markup=subreddits_keyboard(subs),
+            f"📌 <b>Отслеживаемые сабреддиты:</b>\n{listing}\n\n"
+            f"📡 <b>Персональная RSS-лента:</b> {rss_line}",
+            reply_markup=subreddits_keyboard(subs, has_rss=bool(rss_url)),
         )
 
     @router.callback_query(F.data == "sub:add")
@@ -314,7 +380,7 @@ def build_router(
         await state.set_state(BotStates.waiting_new_sub)
         if callback.message:
             await callback.message.answer(
-                "➕ Введите название сабреддита для добавления (например: <code>Upwork</code> или <code>webdev</code>)."
+                "➕ Введите название сабреддита для добавления (например: <code>TelegramBots</code> или <code>Python</code>)."
             )
         await callback.answer()
 
@@ -323,16 +389,17 @@ def build_router(
         if await _deny_if_unauthorized(message):
             await state.clear()
             return
-        raw = (message.text or "").strip().removeprefix("r/").removeprefix("/r/").strip("/")
-        if not raw or " " in raw:
-            await message.answer("Введите одно название без пробелов, например: <code>webdev</code>")
+        raw = sanitize_subreddit(message.text or "")
+        if not raw:
+            await message.answer("Введите название латиницей без пробелов, например: <code>Python</code>")
             return
         added = await db.add_subreddit(raw)
         await state.clear()
         subs = await db.list_subreddits()
+        rss_url = (await agent.get_rss_url()).strip()
         await message.answer(
             f"✅ Сабреддит <code>r/{html.escape(added)}</code> добавлен!",
-            reply_markup=subreddits_keyboard(subs),
+            reply_markup=subreddits_keyboard(subs, has_rss=bool(rss_url)),
         )
 
     @router.callback_query(F.data.startswith("sub:del:"))
@@ -343,13 +410,53 @@ def build_router(
         name = callback.data.split(":", 2)[2]
         await db.remove_subreddit(name)
         subs = await db.list_subreddits()
+        rss_url = (await agent.get_rss_url()).strip()
         listing = "\n".join(f"• <code>r/{html.escape(s)}</code>" for s in subs) or "список пуст"
+        rss_line = "✅ Подключена" if rss_url else "❌ Не подключена"
         if callback.message:
             await callback.message.edit_text(
-                f"📌 <b>Отслеживаемые сабреддиты:</b>\n\n{listing}",
-                reply_markup=subreddits_keyboard(subs),
+                f"📌 <b>Отслеживаемые сабреддиты:</b>\n{listing}\n\n"
+                f"📡 <b>Персональная RSS-лента:</b> {rss_line}",
+                reply_markup=subreddits_keyboard(subs, has_rss=bool(rss_url)),
             )
         await callback.answer(f"r/{name} удалён")
+
+    @router.callback_query(F.data == "rss:set")
+    async def cb_set_rss(callback: CallbackQuery, state: FSMContext) -> None:
+        if await _deny_if_unauthorized(callback):
+            return
+        await state.set_state(BotStates.waiting_rss_url)
+        if callback.message:
+            await callback.message.answer(
+                "📡 <b>Как подключить официальную RSS-ленту Reddit:</b>\n"
+                "1. Открой <code>https://www.reddit.com/prefs/feeds/</code>\n"
+                "2. В разделе <i>private listings</i> нажми правой кнопкой на <b>RSS</b> напротив <i>your front page</i> → <b>Копировать адрес ссылки</b>.\n"
+                "3. Отправь эту ссылку сюда (или отправь <code>clear</code>, чтобы отключить)."
+            )
+        await callback.answer()
+
+    @router.message(BotStates.waiting_rss_url)
+    async def fsm_save_rss(message: Message, state: FSMContext) -> None:
+        if await _deny_if_unauthorized(message):
+            await state.clear()
+            return
+        raw = (message.text or "").strip()
+        await state.clear()
+        if raw.lower() == "clear":
+            await db.set_kv("reddit_rss_url", "")
+            await message.answer("🗑 RSS-лента отключена.", reply_markup=main_keyboard())
+            return
+        if not raw.startswith("http") or "reddit.com" not in raw:
+            await message.answer(
+                "Это не похоже на ссылку Reddit RSS (должна начинаться с https://www.reddit.com/...). Попробуйте снова.",
+                reply_markup=main_keyboard(),
+            )
+            return
+        await db.set_kv("reddit_rss_url", raw)
+        await message.answer(
+            "✅ Персональная RSS-лента сохранена! Теперь попробуй нажать <b>«🔍 Сканировать треды»</b>.",
+            reply_markup=main_keyboard(),
+        )
 
     @router.message(F.text == "📝 О продукте")
     async def btn_product_brief(message: Message, state: FSMContext) -> None:
@@ -376,8 +483,7 @@ def build_router(
         await state.set_state(BotStates.waiting_product_brief)
         if callback.message:
             await callback.message.answer(
-                "✍️ Отправьте новое описание вашего продукта (лучше на английском, "
-                "если планируете постить в англоязычные сабреддиты)."
+                "✍️ Отправьте новое описание вашего продукта (можно по-русски или по-английски)."
             )
         await callback.answer()
 
@@ -402,15 +508,16 @@ def build_router(
         await state.clear()
         stats = await db.get_stats()
         subs = await db.list_subreddits()
+        rss_url = (await agent.get_rss_url()).strip()
         api_status = (
-            f"✅ Подключён (u/{html.escape(settings.reddit_username)})"
+            f"✅ OAuth подключён (u/{html.escape(settings.reddit_username)})"
             if settings.reddit_publish_enabled
-            else "📝 Только черновики (добавьте ключи Reddit в .env)"
+            else ("📡 RSS-лента подключена (ручная публикация)" if rss_url else "📝 Режим черновиков (ручная публикация)")
         )
         llm_status = (
             f"✅ {settings.llm_provider} / {settings.llm_model}"
-            if settings.llm_api_key.strip() and settings.llm_provider != "heuristic"
-            else "⚠️ Шаблонный режим (добавьте LLM_API_KEY в .env)"
+            if settings.llm_api_key.strip() and settings.llm_provider in {"gemini", "openai_compatible"}
+            else f"⚠️ Шаблонный режим (LLM_PROVIDER={settings.llm_provider}, ключ пуст)"
         )
         scan_status = (
             f"каждые {settings.scan_interval_minutes} мин"
@@ -419,7 +526,7 @@ def build_router(
         )
         await message.answer(
             "📊 <b>Статус Reddit ИИ-агента</b>\n\n"
-            f"• Reddit API: {api_status}\n"
+            f"• Reddit: {api_status}\n"
             f"• ИИ-модель: {html.escape(llm_status)}\n"
             f"• Автосканер: <b>{scan_status}</b>\n"
             f"• Сабреддитов: <b>{len(subs)}</b>\n"
@@ -449,6 +556,22 @@ def build_router(
                 disable_web_page_preview=True,
             )
         await callback.answer("Опубликовано на Reddit!", show_alert=True)
+
+    @router.callback_query(F.data.startswith("done:"))
+    async def cb_mark_manual_done(callback: CallbackQuery) -> None:
+        if await _deny_if_unauthorized(callback):
+            return
+        assert callback.data is not None
+        draft_id = int(callback.data.split(":")[1])
+        await db.set_draft_status(draft_id, "published")
+        updated = await db.get_draft(draft_id)
+        if updated and callback.message:
+            await callback.message.edit_text(
+                render_draft_text(updated),
+                reply_markup=draft_keyboard(updated, can_publish_api=settings.reddit_publish_enabled),
+                disable_web_page_preview=True,
+            )
+        await callback.answer("Отмечено как опубликованное!")
 
     @router.callback_query(F.data.startswith("rw:"))
     async def cb_rewrite(callback: CallbackQuery) -> None:

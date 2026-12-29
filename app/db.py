@@ -255,18 +255,25 @@ class Database:
         return [self._row_to_draft(r) for r in rows]
 
     async def update_draft_content(
-        self, draft_id: int, *, title: str, body: str, rules_note: str | None = None
+        self,
+        draft_id: int,
+        *,
+        title: str,
+        body: str,
+        rules_note: str | None = None,
+        target_url: str | None = None,
     ) -> DraftRecord | None:
-        if rules_note is None:
-            await self.conn.execute(
-                "UPDATE drafts SET title = ?, body = ? WHERE id = ?",
-                (title, body, draft_id),
-            )
-        else:
-            await self.conn.execute(
-                "UPDATE drafts SET title = ?, body = ?, rules_note = ? WHERE id = ?",
-                (title, body, rules_note, draft_id),
-            )
+        await self.conn.execute(
+            """
+            UPDATE drafts
+            SET title = ?,
+                body = ?,
+                rules_note = COALESCE(?, rules_note),
+                target_url = COALESCE(?, target_url)
+            WHERE id = ?
+            """,
+            (title, body, rules_note, target_url, draft_id),
+        )
         await self.conn.commit()
         return await self.get_draft(draft_id)
 

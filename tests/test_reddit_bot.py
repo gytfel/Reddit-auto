@@ -171,3 +171,23 @@ async def test_publish_requires_reddit_credentials() -> None:
     finally:
         await agent.close()
         await db.close()
+
+
+def test_setup_env_helpers(tmp_path) -> None:
+    from scripts.setup_env import apply_env_updates, is_env_configured
+
+    env_file = tmp_path / ".env"
+    assert is_env_configured(env_file) is False
+
+    template = "# header\nBOT_TOKEN=123:REPLACE_WITH_YOUR_REDDIT_BOT_TOKEN\nALLOWED_USER_IDS=123456789\n"
+    env_file.write_text(template, encoding="utf-8")
+    assert is_env_configured(env_file) is False
+
+    updated = apply_env_updates(
+        template,
+        {"BOT_TOKEN": "555:REAL_TOKEN", "ALLOWED_USER_IDS": "4242"},
+    )
+    env_file.write_text(updated, encoding="utf-8")
+    assert is_env_configured(env_file) is True
+    assert "# header" in updated
+    assert "ALLOWED_USER_IDS=4242" in updated

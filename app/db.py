@@ -31,6 +31,8 @@ def from_iso(raw: str | None) -> datetime | None:
 @dataclass
 class DraftRecord:
     id: int
+    platform: str  # "reddit" | "reels" | "telegram" | "article" | "x_threads"
+    lang: str  # "ru" | "en"
     kind: str  # "post" | "comment"
     subreddit: str
     task_prompt: str
@@ -65,6 +67,8 @@ CREATE TABLE IF NOT EXISTS kv_store (
 
 CREATE TABLE IF NOT EXISTS drafts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL DEFAULT 'reddit',
+    lang TEXT NOT NULL DEFAULT 'en',
     kind TEXT NOT NULL,
     subreddit TEXT NOT NULL,
     task_prompt TEXT NOT NULL,
@@ -94,7 +98,22 @@ class Database:
         self._conn.row_factory = aiosqlite.Row
         await self._conn.execute("PRAGMA journal_mode=WAL;")
         await self._conn.executescript(SCHEMA_SQL)
+        await self._migrate_drafts_columns()
         await self._conn.commit()
+
+    async def _migrate_drafts_columns(self) -> None:
+        """Backwards-compatible migration for existing SQLite databases."""
+        assert self._conn is not None
+        async with self._conn.execute("PRAGMA table_info(drafts)") as c:
+            cols = {str(row["name"]) for row in await c.fetchall()}
+        if "platform" not in cols:
+            await self._conn.execute(
+                "ALTER TABLE drafts ADD COLUMN platform TEXT NOT NULL DEFAULT 'reddit'"
+            )
+        if "lang" not in cols:
+            await self._conn.execute(
+                "ALTER TABLE drafts ADD COLUMN lang TEXT NOT NULL DEFAULT 'en'"
+            )
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -109,8 +128,11 @@ class Database:
 
     @staticmethod
     def _row_to_draft(row: aiosqlite.Row) -> DraftRecord:
+        keys = row.keys()
         return DraftRecord(
             id=int(row["id"]),
+            platform=str(row["platform"]) if "platform" in keys and row["platform"] else "reddit",
+            lang=str(row["lang"]) if "lang" in keys and row["lang"] else "en",
             kind=row["kind"],
             subreddit=row["subreddit"],
             task_prompt=row["task_prompt"],
@@ -208,6 +230,8 @@ class Database:
         task_prompt: str,
         title: str,
         body: str,
+        platform: str = "reddit",
+        lang: str = "en",
         rules_note: str = "",
         target_thing_id: str | None = None,
         target_url: str | None = None,
@@ -216,12 +240,14 @@ class Database:
         cursor = await self.conn.execute(
             """
             INSERT INTO drafts (
-                kind, subreddit, task_prompt, target_thing_id, target_url,
+                platform, lang, kind, subreddit, task_prompt, target_thing_id, target_url,
                 target_title, title, body, rules_note, status, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
             """,
             (
+                platform,
+                lang,
                 kind,
                 subreddit,
                 task_prompt,
@@ -262,6 +288,7 @@ class Database:
         body: str,
         rules_note: str | None = None,
         target_url: str | None = None,
+        lang: str | None = None,
     ) -> DraftRecord | None:
         await self.conn.execute(
             """
@@ -269,10 +296,11 @@ class Database:
             SET title = ?,
                 body = ?,
                 rules_note = COALESCE(?, rules_note),
-                target_url = COALESCE(?, target_url)
+                target_url = COALESCE(?, target_url),
+                lang = COALESCE(?, lang)
             WHERE id = ?
             """,
-            (title, body, rules_note, target_url, draft_id),
+            (title, body, rules_note, target_url, lang, draft_id),
         )
         await self.conn.commit()
         return await self.get_draft(draft_id)

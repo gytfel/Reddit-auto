@@ -8,6 +8,7 @@ import httpx
 
 from app.config import Settings
 from app.db import Database, DraftRecord
+from app.platforms import PLATFORM_BY_CODE
 from app.reddit_client import (
     RedditClient,
     RedditPost,
@@ -48,7 +49,7 @@ STRICT GROUNDING RULES (violating any rule is a failure):
 3. IGNORE UNRELATED CONTEXT: If "Optional product context" talks about a DIFFERENT project than the user's task, ignore "Optional product context" completely and do NOT mix the two projects.
 4. NATURAL HUMAN REDDIT STYLE: Write 2–4 short casual paragraphs (100–200 words). No AI template headers ("**Tech stack**", "**Pain points**"), no hype buzzwords. End with 1 genuine question to spark comments.
 5. SUBREDDIT RULES: Follow subreddit rules strictly. No links or hard selling if self-promotion is restricted.
-6. LANGUAGE: English for English subreddits; Russian only if the user explicitly asks for Russian.
+6. LANGUAGE: Write STRICTLY in the Requested output language (Russian if Russian is requested, English if English is requested).
 
 Return STRICT JSON with no markdown wrapper:
 {
@@ -87,16 +88,41 @@ Return STRICT JSON with no markdown wrapper:
   "rules_note": "<short Russian note about tone, max 180 chars>"
 }"""
 
-REWRITE_SYSTEM_PROMPT = """You rewrite a Reddit draft based on the user's instruction.
+REWRITE_SYSTEM_PROMPT = """You rewrite a content draft based on the user's instruction.
 Rules:
-1. Keep it natural, human, concise, and compliant with Reddit anti-spam culture.
-2. NEVER invent new facts, numbers, libraries, or API methods that were not in the original draft.
+1. Keep it natural, human, concise, and tailored to its platform.
+2. Preserve the EXACT output language requested (Russian if lang=ru, English if lang=en).
+3. NEVER invent new facts, numbers, libraries, or API methods that were not in the original draft.
 
 Return STRICT JSON with no markdown wrapper:
 {
   "title": "<updated title, or keep original if comment>",
-  "body": "<updated Markdown text>",
+  "body": "<updated text>",
   "rules_note": "<short Russian note about what changed>"
+}"""
+
+WEEKLY_PLAN_SYSTEM_PROMPT = """You are a practical indie marketing strategist creating a 7-day organic promotion plan (zero ad budget).
+Rules:
+1. Base all 7 ideas strictly on the user's product context — NEVER invent fake features, metrics, or user counts.
+2. Mix high-converting organic platforms using ONLY these exact platform codes:
+   - "reels" (15-30s TikTok / Reels / Shorts screen-recording idea)
+   - "telegram" (Telegram channel or native seed post)
+   - "article" (VC.ru / Habr if lang=ru, or Dev.to / IndieHackers if lang=en)
+   - "x_threads" (X / Threads short build-in-public thread)
+   - "reddit" (authentic value-first Reddit post without spam links)
+3. Each idea must have a concrete angle/hook, not vague advice like "post about features".
+4. Write all titles and angles STRICTLY in the requested output language (Russian if lang=ru, English if lang=en).
+
+Return STRICT JSON with no markdown wrapper:
+{
+  "items": [
+    {
+      "day": 1,
+      "platform": "reels",
+      "subreddit": "",
+      "idea": "<concrete, catchy idea/angle up to 160 chars>"
+    }
+  ]
 }"""
 
 
@@ -138,6 +164,23 @@ class RedditAIAgent:
 
     async def get_rss_url(self) -> str:
         return await self.db.get_kv("reddit_rss_url", default=self.settings.reddit_rss_url)
+
+    async def get_content_lang(self) -> str:
+        lang = (await self.db.get_kv("content_lang", default="ru")).strip().lower()
+        return lang if lang in {"ru", "en"} else "ru"
+
+    async def set_content_lang(self, lang: str) -> str:
+        normalized = "en" if lang.strip().lower() == "en" else "ru"
+        await self.db.set_kv("content_lang", normalized)
+        return normalized
+
+    async def get_saved_weekly_plan(self) -> list[dict[str, str | int]]:
+        raw = await self.db.get_kv("weekly_plan_json", default="[]")
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
 
     async def _call_llm_json(
         self, system_prompt: str, user_prompt: str
@@ -216,8 +259,16 @@ class RedditAIAgent:
             logger.warning("LLM call failed (%s); falling back to template", exc)
             return None, f"Сбой запроса к ИИ ({type(exc).__name__}); показан шаблон."
 
-    async def draft_post_from_task(self, subreddit: str, task_prompt: str) -> DraftRecord:
+    async def draft_post_from_task(
+        self, subreddit: str, task_prompt: str, *, lang: str | None = None
+    ) -> DraftRecord:
         sub = sanitize_subreddit(subreddit) or "SideProject"
+        out_lang = lang if lang in {"ru", "en"} else await self.get_content_lang()
+        lang_instruction = (
+            "Russian (write title and body in natural Russian)"
+            if out_lang == "ru"
+            else "English (write title and body in natural English)"
+        )
         rules = await self.reddit.fetch_subreddit_rules(sub)
         hot_posts = await self.reddit.fetch_posts(sub, sort="hot", limit=5)
         brief = await self.get_product_brief()
@@ -226,7 +277,8 @@ class RedditAIAgent:
         hot_titles = "\n".join(f"- {p.title}" for p in hot_posts) or "N/A"
 
         user_prompt = (
-            f"Target subreddit: r/{sub}\n\n"
+            f"Target subreddit: r/{sub}\n"
+            f"Requested output language: {lang_instruction}\n\n"
             f"Subreddit rules:\n{rules_block}\n\n"
             f"Recent popular post titles in r/{sub} (match this style):\n{hot_titles}\n\n"
             f"User's task (PRIMARY — ONLY use facts stated here):\n{task_prompt}\n\n"
@@ -249,6 +301,8 @@ class RedditAIAgent:
             rules_note = llm_err or "Проверьте правила сабреддита перед публикацией."
 
         return await self.db.create_draft(
+            platform="reddit",
+            lang=out_lang,
             kind="post",
             subreddit=sub,
             task_prompt=task_prompt,
@@ -257,6 +311,108 @@ class RedditAIAgent:
             rules_note=rules_note,
             target_url=build_prefilled_submit_url(sub, title, body),
         )
+
+    async def draft_platform_content(
+        self,
+        platform_code: str,
+        task_prompt: str,
+        *,
+        subreddit: str = "SideProject",
+        lang: str | None = None,
+    ) -> DraftRecord:
+        spec = PLATFORM_BY_CODE.get(platform_code)
+        if spec is None or spec.code == "reddit":
+            return await self.draft_post_from_task(subreddit, task_prompt, lang=lang)
+
+        out_lang = lang if lang in {"ru", "en"} else await self.get_content_lang()
+        lang_name = "Russian (lang=ru)" if out_lang == "ru" else "English (lang=en)"
+        brief = await self.get_product_brief()
+
+        user_prompt = (
+            f"Platform: {spec.title}\n"
+            f"Output language: {lang_name}\n\n"
+            f"User's task (PRIMARY — ONLY use facts stated here):\n{task_prompt}\n\n"
+            f"Optional product context (use ONLY if it describes the same project as the task):\n{brief}\n"
+        )
+        llm_data, llm_err = await self._call_llm_json(spec.system_prompt, user_prompt)
+        if llm_data and llm_data.get("body"):
+            title = str(llm_data.get("title") or task_prompt[:100]).strip()[:200]
+            body = str(llm_data["body"]).strip()
+            rules_note = str(llm_data.get("rules_note") or "").strip()[:240]
+        else:
+            title = task_prompt[:100].strip()
+            body = task_prompt.strip()
+            rules_note = llm_err or "Шаблонный режим (подключите LLM_API_KEY в .env)."
+
+        return await self.db.create_draft(
+            platform=spec.code,
+            lang=out_lang,
+            kind="post",
+            subreddit=spec.code,
+            task_prompt=task_prompt,
+            title=title,
+            body=body,
+            rules_note=rules_note,
+            target_url=None,
+        )
+
+    async def generate_weekly_plan(self, *, lang: str | None = None) -> tuple[list[dict[str, str | int]], str | None]:
+        out_lang = lang if lang in {"ru", "en"} else await self.get_content_lang()
+        lang_name = "Russian (lang=ru)" if out_lang == "ru" else "English (lang=en)"
+        brief = await self.get_product_brief()
+
+        user_prompt = (
+            f"Output language: {lang_name}\n\n"
+            f"Product to promote:\n{brief}\n\n"
+            "Generate 7 distinct, high-converting organic content ideas for Days 1..7."
+        )
+        llm_data, llm_err = await self._call_llm_json(WEEKLY_PLAN_SYSTEM_PROMPT, user_prompt)
+        items: list[dict[str, str | int]] = []
+        if llm_data and isinstance(llm_data.get("items"), list):
+            for idx, raw_item in enumerate(llm_data["items"][:7], start=1):
+                if not isinstance(raw_item, dict):
+                    continue
+                p_code = str(raw_item.get("platform") or "reels").strip().lower()
+                if p_code not in PLATFORM_BY_CODE:
+                    p_code = "reels"
+                idea = str(raw_item.get("idea") or "").strip()
+                if not idea:
+                    continue
+                sub = sanitize_subreddit(str(raw_item.get("subreddit") or "")) or "SideProject"
+                items.append(
+                    {
+                        "day": idx,
+                        "platform": p_code,
+                        "subreddit": sub if p_code == "reddit" else "",
+                        "idea": idea[:220],
+                    }
+                )
+
+        if not items:
+            # Clean deterministic fallback plan if LLM is offline
+            if out_lang == "ru":
+                items = [
+                    {"day": 1, "platform": "reels", "subreddit": "", "idea": "Короткий скринкаст 15 сек: показываем главную боль и как бот решает её в 1 клик."},
+                    {"day": 2, "platform": "telegram", "subreddit": "", "idea": "Пост-знакомство: зачем я сделал этого бота и кому он экономит время."},
+                    {"day": 3, "platform": "reddit", "subreddit": "SideProject", "idea": "Честная история создания проекта и вопрос сообществу про фичи."},
+                    {"day": 4, "platform": "x_threads", "subreddit": "", "idea": "Тред из 4 постов: путь от идеи до первого рабочего прототипа."},
+                    {"day": 5, "platform": "reels", "subreddit": "", "idea": "Видео «До / После»: как выглядела задача руками и как работает с ботом."},
+                    {"day": 6, "platform": "article", "subreddit": "", "idea": "Разбор-кейс на VC.ru/Habr: как я написал Telegram-бота на Python и что понял."},
+                    {"day": 7, "platform": "reels", "subreddit": "", "idea": "Ответ на частый вопрос пользователей + приглашение протестировать бота."},
+                ]
+            else:
+                items = [
+                    {"day": 1, "platform": "reels", "subreddit": "", "idea": "15s screen recording showing the exact problem and how the bot solves it instantly."},
+                    {"day": 2, "platform": "x_threads", "subreddit": "", "idea": "4-post build-in-public thread: why I built this Telegram bot and what I learned."},
+                    {"day": 3, "platform": "reddit", "subreddit": "SideProject", "idea": "Honest story of building the bot and asking the community for UX feedback."},
+                    {"day": 4, "platform": "telegram", "subreddit": "", "idea": "Short channel launch post explaining the 3 core things the bot handles."},
+                    {"day": 5, "platform": "reels", "subreddit": "", "idea": "Before vs After demo video showing the manual pain vs the bot workflow."},
+                    {"day": 6, "platform": "article", "subreddit": "", "idea": "Dev.to / IndieHackers write-up on shipping a focused Telegram utility in Python."},
+                    {"day": 7, "platform": "reels", "subreddit": "", "idea": "Quick FAQ / hidden trick demo inviting viewers to test and drop feedback."},
+                ]
+
+        await self.db.set_kv("weekly_plan_json", json.dumps(items, ensure_ascii=False))
+        return items, llm_err
 
     async def draft_reply_to_text(
         self, post_text: str, *, subreddit: str = "reddit", post_url: str | None = None
@@ -376,14 +532,19 @@ class RedditAIAgent:
 
         return created
 
-    async def rewrite_draft(self, draft_id: int, instruction: str) -> DraftRecord | None:
+    async def rewrite_draft(
+        self, draft_id: int, instruction: str, *, target_lang: str | None = None
+    ) -> DraftRecord | None:
         draft = await self.db.get_draft(draft_id)
         if draft is None or draft.status != "pending":
             return None
 
+        out_lang = target_lang if target_lang in {"ru", "en"} else draft.lang
         user_prompt = (
+            f"Platform: {draft.platform}\n"
             f"Kind: {draft.kind}\n"
-            f"Subreddit: r/{draft.subreddit}\n"
+            f"Output language (KEEP THIS EXACT LANGUAGE): {'Russian (lang=ru)' if out_lang == 'ru' else 'English (lang=en)'}\n"
+            f"Subreddit/target: {draft.subreddit}\n"
             f"Current title: {draft.title}\n"
             f"Current body:\n{draft.body}\n\n"
             f"Rewrite instruction: {instruction}\n"
@@ -399,7 +560,7 @@ class RedditAIAgent:
             new_note = str(llm_data.get("rules_note") or draft.rules_note).strip()[:240]
             new_url = (
                 build_prefilled_submit_url(draft.subreddit, new_title, new_body)
-                if draft.kind == "post"
+                if draft.platform == "reddit" and draft.kind == "post"
                 else draft.target_url
             )
             return await self.db.update_draft_content(
@@ -408,6 +569,7 @@ class RedditAIAgent:
                 body=new_body,
                 rules_note=new_note,
                 target_url=new_url,
+                lang=out_lang,
             )
 
         updated_body = draft.body

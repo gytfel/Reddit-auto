@@ -1,7 +1,16 @@
 from __future__ import annotations
 
+import aiosqlite
+
 from app.ai_agent import RedditAIAgent, is_relevant_thread
-from app.bot import draft_keyboard, render_draft_text
+from app.bot import (
+    draft_keyboard,
+    main_keyboard,
+    platform_picker_keyboard,
+    render_draft_text,
+    render_weekly_plan_text,
+    weekly_plan_keyboard,
+)
 from app.config import Settings
 from app.db import Database
 from app.reddit_client import (
@@ -243,3 +252,122 @@ def test_setup_env_helpers_and_key_detection(tmp_path) -> None:
     assert is_env_configured(env_file) is True
     assert "# header" in updated
     assert "ALLOWED_USER_IDS=4242" in updated
+
+
+async def test_legacy_db_migration_preserves_existing_drafts(tmp_path) -> None:
+    db_file = tmp_path / "legacy.db"
+    async with aiosqlite.connect(db_file) as conn:
+        await conn.execute(
+            """
+            CREATE TABLE drafts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                subreddit TEXT NOT NULL,
+                task_prompt TEXT NOT NULL,
+                target_thing_id TEXT,
+                target_url TEXT,
+                target_title TEXT,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                rules_note TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                published_url TEXT,
+                created_at TEXT NOT NULL,
+                published_at TEXT
+            )
+            """
+        )
+        await conn.execute(
+            """
+            INSERT INTO drafts (kind, subreddit, task_prompt, title, body, created_at)
+            VALUES ('post', 'SideProject', 'old task', 'Old Title', 'Old Body', '2026-01-01T00:00:00+00:00')
+            """
+        )
+        await conn.commit()
+
+    db = Database(str(db_file))
+    await db.connect()
+    try:
+        draft = await db.get_draft(1)
+        assert draft is not None
+        assert draft.title == "Old Title"
+        assert draft.platform == "reddit"
+        assert draft.lang == "en"
+    finally:
+        await db.close()
+
+
+async def test_multi_platform_language_toggle_and_weekly_plan() -> None:
+    settings = Settings(BOT_TOKEN="test:token", LLM_PROVIDER="heuristic", DB_PATH=":memory:")
+    db = Database(":memory:")
+    await db.connect()
+    fake_reddit = FakeRedditClient()
+    agent = RedditAIAgent(db=db, settings=settings, reddit_client=fake_reddit)  # type: ignore[arg-type]
+
+    try:
+        # Default language is RU, can toggle to EN and back
+        assert await agent.get_content_lang() == "ru"
+        assert "🇷🇺 RU" in main_keyboard("ru").keyboard[3][0].text
+        assert await agent.set_content_lang("en") == "en"
+        assert await agent.get_content_lang() == "en"
+        assert "🇬🇧 EN" in main_keyboard("en").keyboard[3][0].text
+
+        picker_en = platform_picker_keyboard("en")
+        picker_labels = [btn.text for row in picker_en.inline_keyboard for btn in row]
+        assert "✅ 🇬🇧 English" in picker_labels
+        assert "🎬 Reels / Shorts / TikTok" in picker_labels
+
+        # Multi-platform draft generation (Reels, Telegram, Article, X/Threads)
+        reels_draft = await agent.draft_platform_content(
+            "reels",
+            "15s demo of Telegram bot saving deleted messages",
+            lang="ru",
+        )
+        assert reels_draft.platform == "reels"
+        assert reels_draft.lang == "ru"
+        assert reels_draft.target_url is None
+        rendered_reels = render_draft_text(reels_draft)
+        assert "Reels / Shorts / TikTok" in rendered_reels
+        assert "🇷🇺 RU" in rendered_reels
+
+        kb = draft_keyboard(reels_draft, can_publish_api=True)
+        callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row if btn.callback_data]
+        assert f"rw:{reels_draft.id}:translate:en" in callbacks
+        assert f"pub:{reels_draft.id}" not in callbacks  # Reddit API button only for Reddit
+
+        # Weekly plan generation in RU and EN + persistence
+        plan_ru, _ = await agent.generate_weekly_plan(lang="ru")
+        assert len(plan_ru) == 7
+        assert len(await agent.get_saved_weekly_plan()) == 7
+        plan_text_ru = render_weekly_plan_text(plan_ru, "ru")
+        assert "🇷🇺 RU" in plan_text_ru
+        plan_kb_ru = weekly_plan_keyboard(plan_ru, "ru")
+        plan_cbs = [btn.callback_data for row in plan_kb_ru.inline_keyboard for btn in row if btn.callback_data]
+        assert "plan:gen:0" in plan_cbs
+        assert "plan:gen:6" in plan_cbs
+        assert "plan:lang:en" in plan_cbs
+
+        plan_en, _ = await agent.generate_weekly_plan(lang="en")
+        assert len(plan_en) == 7
+        assert "🇬🇧 EN" in render_weekly_plan_text(plan_en, "en")
+
+        # Simulated LLM translation rewrite updates draft.lang
+        async def fake_llm_json(system_prompt: str, user_prompt: str):
+            return (
+                {
+                    "title": "Translated Hook",
+                    "body": "Translated body in English",
+                    "rules_note": "Переведено на английский.",
+                },
+                None,
+            )
+
+        agent._call_llm_json = fake_llm_json  # type: ignore[method-assign]
+        translated = await agent.rewrite_draft(reels_draft.id, "Translate", target_lang="en")
+        assert translated is not None
+        assert translated.lang == "en"
+        assert translated.title == "Translated Hook"
+        assert translated.body == "Translated body in English"
+    finally:
+        await agent.close()
+        await db.close()
